@@ -95,3 +95,87 @@ def test_healthz(client):
     res = client.get("/healthz")
     assert res.status_code == 200
     assert res.get_json()["ok"] is True
+
+
+def _post(client, path, payload=None):
+    return client.post(path, json=payload or {})
+
+
+def test_disk_fault_blocks_teardown_and_retry_resumes(client):
+    assert _post(client, "/api/disk-fault", {"enabled": True}).get_json()["state"]["disk_fault"] is True
+    res = _post(client, "/api/upgrade", {"image": BAD})
+    assert res.status_code == 200
+    state = res.get_json()["state"]
+    rollout = state["rollout"]
+    assert rollout["phase"] == "blocked"
+    assert rollout["stage"] == "teardown_failed"
+    assert rollout["failure"]["ordinal"] == 2
+    # Old baseline pod still ready and still owns the claim.
+    stuck = next(p for p in state["pods"] if p["ordinal"] == 2)
+    assert stuck["pod"]["ready"] is True
+    assert stuck["volume"]["owner"] == stuck["pod"]["uid"]
+    # Retrying before recovery keeps it blocked.
+    res = _post(client, "/api/retry", {"rollout_id": rollout["id"]})
+    assert res.get_json()["state"]["rollout"]["phase"] == "blocked"
+    # Recover the disk and retry from the stuck step.
+    assert _post(client, "/api/disk-fault", {"enabled": False}).get_json()["state"]["disk_fault"] is False
+    res = _post(client, "/api/retry", {"rollout_id": rollout["id"]})
+    state = res.get_json()["state"]
+    assert state["rollout"]["stage"] == "awaiting_ready"
+    for ordinal in (2, 1, 0):
+        uid = pod(state, ordinal)["uid"]
+        state = _post(client, f"/api/pods/{ordinal}/ready", {"uid": uid}).get_json()["state"]
+    assert state["rollout"]["phase"] == "completed"
+    assert client.get("/api/state").get_json()["invariants"]["ok"]
+
+
+def test_disk_fault_blocks_create_and_renders_stuck_step(client):
+    state = _post(
+        client, "/api/upgrade", {"image": BAD, "pause_between": True}
+    ).get_json()["state"]
+    rid = state["rollout"]["id"]
+    _post(client, "/api/disk-fault", {"enabled": True})
+    res = _post(client, "/api/continue", {"rollout_id": rid})
+    state = res.get_json()["state"]
+    assert state["rollout"]["phase"] == "blocked"
+    assert state["rollout"]["stage"] == "create_failed"
+    stuck = next(p for p in state["pods"] if p["ordinal"] == 2)
+    assert stuck["pod"] is None and stuck["volume"]["owner"] is None
+    # The page shell renders the disk-fault panel; the stuck step itself is
+    # rendered by the JS bundle from the initial state payload.
+    html = client.get("/").get_data(as_text=True)
+    assert "磁盘故障注入" in html
+    js = client.get("/static/app.js").get_data(as_text=True)
+    assert "卡在写盘失败" in js
+    assert "建新写盘失败" in js
+    assert 'data-action="retry"' in js
+    _post(client, "/api/disk-fault", {"enabled": False})
+    state = _post(client, "/api/retry", {"rollout_id": rid}).get_json()["state"]
+    assert state["rollout"]["stage"] == "awaiting_ready"
+    assert client.get("/api/state").get_json()["invariants"]["ok"]
+
+
+def test_retry_without_blocked_step_returns_409(client):
+    _post(client, "/api/upgrade", {"image": BAD})
+    res = _post(client, "/api/retry")
+    assert res.status_code == 409
+    assert res.get_json()["ok"] is False
+
+
+def test_reset_refused_while_disk_failing(client):
+    _post(client, "/api/disk-fault", {"enabled": True})
+    res = _post(client, "/api/reset")
+    assert res.status_code == 409
+    body = res.get_json()
+    assert body["ok"] is False and "磁盘" in body["error"]
+    _post(client, "/api/disk-fault", {"enabled": False})
+    assert _post(client, "/api/reset").status_code == 200
+
+
+def test_index_renders_disk_fault_panel(client):
+    html = client.get("/").get_data(as_text=True)
+    # The panel container is server-rendered; its buttons are rendered by JS.
+    assert "磁盘故障注入" in html
+    assert 'id="disk-body"' in html
+    js = client.get("/static/app.js").get_data(as_text=True)
+    assert 'data-action="disk-fault"' in js

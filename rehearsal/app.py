@@ -77,6 +77,22 @@ def create_app(config: dict | None = None) -> Flask:
         body = request.get_json(silent=True) or request.form
         return run(lambda: controller.continue_rollout(rollout_id=_int(body.get("rollout_id"))))
 
+    @app.post("/api/retry")
+    def api_retry():
+        body = request.get_json(silent=True) or request.form
+        return run(lambda: controller.retry_blocked(rollout_id=_int(body.get("rollout_id"))))
+
+    @app.post("/api/disk-fault")
+    def api_disk_fault():
+        body = request.get_json(silent=True) or request.form
+        enabled = str(body.get("enabled", "")).lower() in {"1", "true", "on", "yes"}
+
+        def toggle():
+            controller.set_disk_fault(enabled)
+            return controller.state()
+
+        return run(toggle)
+
     @app.post("/api/pause")
     def api_pause():
         body = request.get_json(silent=True) or request.form

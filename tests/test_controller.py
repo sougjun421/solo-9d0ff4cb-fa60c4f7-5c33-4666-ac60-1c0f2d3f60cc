@@ -292,3 +292,291 @@ def test_paused_upgrade_continue_is_dead_after_rollback(ctl):
     with pytest.raises(RehearsalError):
         ctl.continue_rollout(rollout_id=rollback_id)
     assert row(state, 2)["pod"]["uid"] == row(state, 2)["volume"]["owner"]
+
+
+# ------------------------------------------------------------- disk write faults
+
+def _volume_snapshot(ctl, ordinal):
+    import json
+    from pathlib import Path
+
+    path = Path(ctl.store.root) / f"data-{ctl.statefulset}-{ordinal}.json"
+    return ctl.store.get(ordinal).to_dict(), json.loads(path.read_text())
+
+
+def test_teardown_write_failure_keeps_old_pod_ready_and_claim_owned(ctl):
+    # Complete an upgrade, then start a rollback with the disk failing: the
+    # teardown of the ready (bad-image) pod at ordinal 2 must fail atomically.
+    state = ctl.start_upgrade(BAD)
+    for ordinal in (2, 1, 0):
+        state = ctl.report_ready(ordinal, pod(state, ordinal)["uid"])
+    assert state["rollout"]["phase"] == "completed"
+    old_pod = pod(state, 2)
+    assert old_pod["ready"] is True
+    mem_before, disk_before = _volume_snapshot(ctl, 2)
+
+    ctl.set_disk_fault(True)
+    state = ctl.start_rollback()
+    rollout = state["rollout"]
+    assert rollout["phase"] == "blocked"
+    assert rollout["stage"] == "teardown_failed"
+    assert rollout["failure"]["preflight"] is False
+    assert rollout["current"] == 2
+    # The old pod is still registered, still ready and still owns the claim.
+    assert row(state, 2)["pod"] is not None
+    assert row(state, 2)["pod"]["uid"] == old_pod["uid"]
+    assert row(state, 2)["pod"]["ready"] is True
+    assert row(state, 2)["volume"]["owner"] == old_pod["uid"]
+    # Neither memory nor disk changed.
+    assert ctl.store.get(2).to_dict() == mem_before
+    assert _volume_snapshot(ctl, 2)[1] == disk_before
+    assert state["invariants"]["ok"]
+    # Retrying while the disk is still failing keeps everything parked.
+    state = ctl.retry_blocked()
+    assert state["rollout"]["phase"] == "blocked"
+    assert row(state, 2)["pod"]["uid"] == old_pod["uid"]
+    assert _volume_snapshot(ctl, 2)[1] == disk_before
+    ctl.set_disk_fault(False)
+
+    state = ctl.retry_blocked()
+    rollout = state["rollout"]
+    assert rollout["stage"] == "awaiting_ready"
+    assert row(state, 2)["pod"]["image"] == GOOD
+    assert row(state, 2)["volume"]["owner"] == row(state, 2)["pod"]["uid"]
+    # The original sample payload survived the whole incident.
+    assert row(state, 2)["volume"]["data"]["checksum"] == mem_before["data"]["checksum"]
+    for ordinal in (2, 1, 0):
+        state = ctl.report_ready(ordinal, pod(state, ordinal)["uid"])
+    assert state["rollout"]["phase"] == "completed"
+    assert state["invariants"]["ok"]
+
+
+def test_teardown_failure_at_upgrade_start_blocks_and_resumes(ctl):
+    ctl.set_disk_fault(True)
+    state = ctl.start_upgrade(BAD)
+    rollout = state["rollout"]
+    assert rollout["phase"] == "blocked"
+    assert rollout["stage"] == "teardown_failed"
+    assert rollout["current"] == 2
+    baseline = pod(state, 2)
+    assert baseline["ready"] is True
+    assert row(state, 2)["volume"]["owner"] == baseline["uid"]
+    ctl.set_disk_fault(False)
+    state = ctl.retry_blocked()
+    assert state["rollout"]["stage"] == "awaiting_ready"
+    new2 = pod(state, 2)
+    assert new2["uid"] != baseline["uid"]
+    assert row(state, 2)["volume"]["owner"] == new2["uid"]
+    state = ctl.report_ready(2, new2["uid"])
+    state = ctl.report_ready(1, pod(state, 1)["uid"])
+    state = ctl.report_ready(0, pod(state, 0)["uid"])
+    assert state["rollout"]["phase"] == "completed"
+    assert state["invariants"]["ok"]
+
+
+def test_create_write_failure_leaves_empty_ordinal_and_unmounted_volume(ctl):
+    state = ctl.start_upgrade(BAD, pause_between=True)
+    assert row(state, 2)["pod"] is None
+    assert row(state, 2)["volume"]["owner"] is None
+    mem_before, disk_before = _volume_snapshot(ctl, 2)
+    mounts_before = mem_before["data"]["mounts"]
+
+    ctl.set_disk_fault(True)
+    state = ctl.continue_rollout()
+    rollout = state["rollout"]
+    assert rollout["phase"] == "blocked"
+    assert rollout["stage"] == "create_failed"
+    assert rollout["current"] == 2
+    # No pod exists for the ordinal and the claim is not mounted anywhere.
+    assert row(state, 2)["pod"] is None
+    assert row(state, 2)["volume"]["owner"] is None
+    assert ctl.store.get(2).data["mounts"] == mounts_before
+    assert ctl.store.get(2).to_dict() == mem_before
+    assert _volume_snapshot(ctl, 2)[1] == disk_before
+    assert state["invariants"]["ok"]
+
+    ctl.set_disk_fault(False)
+    state = ctl.retry_blocked()
+    assert state["rollout"]["stage"] == "awaiting_ready"
+    new2 = pod(state, 2)
+    assert row(state, 2)["volume"]["owner"] == new2["uid"]
+    # Exactly one mount was recorded for the successfully built pod.
+    assert row(state, 2)["volume"]["data"]["mounts"] == mounts_before + 1
+    assert row(state, 2)["volume"]["data"]["last_writer"] == new2["uid"]
+    assert row(state, 2)["volume"]["data"]["checksum"] == mem_before["data"]["checksum"]
+
+
+def test_failed_create_records_only_one_mount_after_recovery(ctl):
+    ctl.start_upgrade(BAD, pause_between=True)
+    mounts_before = ctl.store.get(2).data["mounts"]
+    ctl.set_disk_fault(True)
+    # The first attempt comes from the brake point; later ones are retries.
+    state = ctl.continue_rollout()
+    assert state["rollout"]["phase"] == "blocked"
+    for _ in range(2):
+        state = ctl.retry_blocked()
+        assert state["rollout"]["phase"] == "blocked"
+        assert ctl.pods.get(2) is None
+        assert ctl.store.get(2).data["mounts"] == mounts_before
+    ctl.set_disk_fault(False)
+    state = ctl.retry_blocked()
+    new2 = pod(state, 2)
+    assert ctl.store.get(2).data["mounts"] == mounts_before + 1
+    assert ctl.store.get(2).owner == new2["uid"]
+
+
+def test_ready_report_that_triggers_failure_keeps_prior_ready_and_completion(ctl):
+    state = ctl.start_upgrade(BAD)
+    uid2 = pod(state, 2)["uid"]
+    state = ctl.report_ready(2, uid2)
+    assert state["rollout"]["completed"] == [2]
+    uid1 = pod(state, 1)["uid"]
+    p0_before = pod(state, 0)
+    mem_before, disk_before = _volume_snapshot(ctl, 0)
+
+    ctl.set_disk_fault(True)
+    # Reporting ordinal 1 ready completes it, then teardown of ordinal 0 fails.
+    state = ctl.report_ready(1, uid1)
+    rollout = state["rollout"]
+    assert rollout["phase"] == "blocked"
+    assert rollout["stage"] == "teardown_failed"
+    assert rollout["current"] == 0
+    # The reporting pod stays ready and its completion record is preserved.
+    assert pod(state, 1)["uid"] == uid1
+    assert pod(state, 1)["ready"] is True
+    assert rollout["completed"] == [2, 1]
+    # Ordinal 0 is untouched in memory and on disk.
+    assert pod(state, 0)["uid"] == p0_before["uid"]
+    assert pod(state, 0)["ready"] is True
+    assert ctl.store.get(0).to_dict() == mem_before
+    assert _volume_snapshot(ctl, 0)[1] == disk_before
+    assert state["invariants"]["ok"]
+
+    ctl.set_disk_fault(False)
+    state = ctl.retry_blocked()
+    assert state["rollout"]["stage"] == "awaiting_ready"
+    state = ctl.report_ready(0, pod(state, 0)["uid"])
+    assert state["rollout"]["phase"] == "completed"
+    assert state["invariants"]["ok"]
+
+
+def test_retry_without_blocked_step_is_rejected(ctl):
+    ctl.start_upgrade(BAD)
+    with pytest.raises(RehearsalError):
+        ctl.retry_blocked()
+
+
+def test_pause_toggle_rejected_while_blocked(ctl):
+    ctl.set_disk_fault(True)
+    ctl.start_upgrade(BAD)
+    with pytest.raises(RehearsalError):
+        ctl.set_pause(True)
+    ctl.set_disk_fault(False)
+    state = ctl.retry_blocked()
+    assert state["rollout"]["stage"] == "awaiting_ready"
+
+
+def test_new_upgrade_cannot_start_while_rollout_is_blocked(ctl):
+    ctl.set_disk_fault(True)
+    ctl.start_upgrade(BAD)
+    ctl.set_disk_fault(False)
+    with pytest.raises(RehearsalError):
+        ctl.start_upgrade("registry.example.com/payments-api:1.5.0")
+
+
+def test_reset_is_refused_while_disk_is_failing(ctl):
+    ctl.start_upgrade(BAD)
+    ctl.set_disk_fault(True)
+    with pytest.raises(RehearsalError):
+        ctl.reset()
+    ctl.set_disk_fault(False)
+    ctl.reset()
+    assert ctl.state()["invariants"]["ok"]
+
+
+def test_real_oserror_blocks_teardown_and_resumes(ctl, tmp_path):
+    import os
+    import stat
+
+    root = str(tmp_path / "ro-volumes")
+    broken = RehearsalController(root)
+    broken.start_upgrade(BAD)
+    os.chmod(root, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        state = broken.start_rollback()
+        assert state["rollout"]["phase"] == "blocked"
+        assert state["rollout"]["stage"] == "teardown_failed"
+        # The not-yet-ready upgrade pod survives the failed revoke and keeps
+        # its claim.
+        assert pod(state, 2)["ready"] is False
+        assert row(state, 2)["volume"]["owner"] == pod(state, 2)["uid"]
+    finally:
+        os.chmod(root, stat.S_IRWXU)
+    state = broken.retry_blocked()
+    assert state["rollout"]["stage"] == "awaiting_ready"
+    state = broken.report_ready(2, pod(state, 2)["uid"])
+    assert state["rollout"]["phase"] == "completed"
+    assert state["invariants"]["ok"]
+
+
+def test_rollback_preflight_failure_blocks_and_resumes_in_order(ctl):
+    state = ctl.start_upgrade(BAD)
+    ctl.report_ready(2, pod(state, 2)["uid"])
+    not_ready_1 = pod(ctl.state(), 1)["uid"]
+
+    ctl.set_disk_fault(True)
+    state = ctl.start_rollback()
+    rollout = state["rollout"]
+    assert rollout["kind"] == "rollback"
+    assert rollout["phase"] == "blocked"
+    assert rollout["stage"] == "teardown_failed"
+    assert rollout["current"] == 1
+    assert rollout["failure"]["preflight"] is True
+    # The not-ready bad pod at ordinal 1 still exists and still owns its claim.
+    assert pod(state, 1)["uid"] == not_ready_1
+    assert row(state, 1)["volume"]["owner"] == not_ready_1
+
+    ctl.set_disk_fault(False)
+    state = ctl.retry_blocked()
+    rollout = state["rollout"]
+    # Resumes from the highest remaining ordinal, not from the blocked one.
+    assert rollout["stage"] == "awaiting_ready"
+    assert rollout["current"] == 2
+    state = ctl.report_ready(2, pod(state, 2)["uid"])
+    state = ctl.report_ready(1, pod(state, 1)["uid"])
+    assert state["rollout"]["phase"] == "completed"
+    assert all(p["pod"]["image"] == GOOD for p in state["pods"])
+    assert state["invariants"]["ok"]
+
+
+# ------------------------------------------------------------- store atomicity
+
+def test_failed_attach_changes_nothing_in_memory_or_on_disk(tmp_path):
+    import json
+    from pathlib import Path
+
+    from rehearsal.store import DiskWriteError, VolumeStore
+
+    store = VolumeStore(str(tmp_path / "vol"), "payments")
+    store.seed(2, {"tenant": "tenant-03", "checksum": "abc"})
+    store.attach(2, "pod-A")
+    before_mem = store.get(2).to_dict()
+    before_disk = json.loads(Path(store.root, "data-payments-2.json").read_text())
+
+    store.set_fail_writes(True)
+    with pytest.raises(DiskWriteError):
+        store.attach(2, "pod-B", metadata={"last_image": BAD})
+    with pytest.raises(DiskWriteError):
+        store.detach(2, "pod-A")
+    with pytest.raises(DiskWriteError):
+        store.write(2, last_image="ghost")
+    store.set_fail_writes(False)
+
+    assert store.get(2).to_dict() == before_mem
+    assert json.loads(Path(store.root, "data-payments-2.json").read_text()) == before_disk
+    # A successful attach afterwards still counts a single new mount.
+    vol = store.attach(2, "pod-B", metadata={"last_image": BAD})
+    assert vol.owner == "pod-B"
+    assert vol.data["mounts"] == before_mem["data"]["mounts"] + 1
+    assert vol.data["last_image"] == BAD
+    assert vol.data["checksum"] == "abc"

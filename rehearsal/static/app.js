@@ -74,8 +74,29 @@
     const kind = r.kind === "upgrade" ? "升级" : "回滚";
     if (r.phase === "completed") return [`${kind} #${r.id} 已完成`, "ok"];
     if (r.phase === "aborted") return [`${kind} #${r.id} 已中止`, "bad"];
+    if (r.phase === "blocked") return [`${kind} #${r.id} 卡在写盘失败`, "bad"];
     if (r.phase === "paused") return [`${kind} #${r.id} 暂停于拆建之间`, "warn"];
     return [`${kind} #${r.id} 进行中`, "warn"];
+  }
+
+  const STAGE_LABELS = {
+    teardown_failed: "拆旧写盘失败：旧 Pod 继续持卷并保持就绪",
+    create_failed: "建新写盘失败：序号留空、卷未挂载，等待写盘恢复后重建",
+    awaiting_create: "旧 Pod 已拆除，等待建新（可继续或回滚）",
+    awaiting_ready: "新 Pod 已建，等待就绪回报",
+  };
+
+  function renderDiskPanel() {
+    const body = $("#disk-body");
+    if (!body || !state.current) return;
+    const faulting = !!state.current.disk_fault;
+    body.innerHTML = `
+      <span class="pill ${faulting ? "bad" : "ok"}">
+        磁盘写盘 ${faulting ? "故障中" : "正常"}
+      </span>
+      <button class="btn small ${faulting ? "primary" : ""}" data-action="disk-fault" data-enabled="${faulting ? "0" : "1"}">
+        ${faulting ? "恢复写盘" : "注入写盘失败"}
+      </button>`;
   }
 
   function renderRollout() {
@@ -95,37 +116,53 @@
 
     if (!r) {
       body.innerHTML = `<p class="muted">尚无升级。选择目标镜像后开始，重建将按 ${esc(state.current.large_to_small.join(" → "))} 倒序进行。</p>`;
+      renderDiskPanel();
       return;
     }
 
+    const blocked = r.phase === "blocked";
     const steps = r.targets.map((ordinal) => {
       const done = r.completed.includes(ordinal);
       const active = r.current === ordinal;
       let detail;
       if (done) detail = "已完成";
-      else if (active && r.stage === "awaiting_create") detail = "旧 Pod 已拆除，等待建新（可继续或回滚）";
-      else if (active && r.stage === "awaiting_ready") detail = "新 Pod 已建，等待就绪回报";
+      else if (active && STAGE_LABELS[r.stage]) detail = STAGE_LABELS[r.stage];
       else if (active) detail = "处理中";
       else detail = "等待中";
       return `
-        <div class="step ${active ? "active" : ""} ${done ? "done" : ""}">
+        <div class="step ${active ? "active" : ""} ${done ? "done" : ""} ${active && blocked ? "blocked" : ""}">
           <span class="badge">${ordinal}</span>
           <span class="desc">
             <div class="title">${esc(state.current.statefulset)}-${ordinal}</div>
             <div class="tiny muted">${esc(detail)}</div>
           </span>
-          <span class="tiny">${done ? "✓" : active ? "●" : "·"}</span>
+          <span class="tiny">${done ? "✓" : active ? (blocked ? "✕" : "●") : "·"}</span>
         </div>`;
     }).join("");
 
-    const banner = r.stage === "awaiting_create"
-      ? `<div class="stage-note"><strong>已停在拆旧与建新之间。</strong>
+    let banner = "";
+    if (blocked && r.failure) {
+      banner = `<div class="stage-note danger-note">
+          <strong>写盘失败，序号 ${r.current} 卡在「${r.failure.stage === "teardown_failed" ? "拆旧" : "建新"}」步骤。</strong>
+          <div class="tiny" style="margin-top:4px">${esc(r.failure.error)}</div>
+          <div class="tiny" style="margin-top:4px">
+            失败时间 ${esc(r.failure.at.replace("T", " ").slice(0, 19))}；
+            卷内容与挂载记录未被该步骤改动。先在左侧${r.failure.stage === "teardown_failed" ? "恢复写盘后重试拆旧" : "恢复写盘后重试建新"}。
+          </div>
+        </div>`;
+    } else if (r.stage === "awaiting_create") {
+      banner = `<div class="stage-note"><strong>已停在拆旧与建新之间。</strong>
            序号 ${r.current} 的旧实例已拆除、卷已解绑。此时可以“继续重建”，
-           也可以直接回滚，序号 ${r.current} 不会被未经确认的新 Pod 接管。</div>`
-      : "";
+           也可以直接回滚，序号 ${r.current} 不会被未经确认的新 Pod 接管。</div>`;
+    }
 
     let actions = "";
-    if (r.phase === "paused") {
+    if (blocked) {
+      actions += `<button class="btn primary" style="width:auto" data-action="retry"
+                     data-rollout="${r.id}">
+                     从卡住的步骤继续（序号 ${r.current} · ${r.failure && r.failure.stage === "teardown_failed" ? "拆旧" : "建新"}）
+                   </button>`;
+    } else if (r.phase === "paused") {
       actions += `<button class="btn primary" style="width:auto" data-action="continue">继续重建序号 ${r.current}</button>`;
       actions += `<button class="btn" data-action="pause" data-enabled="0">取消后续暂停</button>`;
     } else if (r.phase === "in_progress") {
@@ -141,6 +178,7 @@
       <div class="rollout-steps">${steps}</div>
       ${banner}
       <div class="actions-row">${actions}</div>`;
+    renderDiskPanel();
     syncButtons();
   }
 
@@ -148,9 +186,11 @@
     const rows = $("#pod-rows");
     if (!rows || !state.current) return;
     const r = activeRollout();
+    const blockedOrdinal = r && r.phase === "blocked" ? r.current : null;
     rows.innerHTML = state.current.pods.map((row) => {
       const p = row.pod;
       const v = row.volume;
+      const stuck = blockedOrdinal === row.ordinal;
       const readyBadge = p
         ? `<span class="dot ${p.ready ? "ready" : "pending"}"></span>${p.ready ? "就绪" : "未就绪"}`
         : `<span class="dot gone"></span> 已拆除`;
@@ -162,8 +202,8 @@
              data-uid="${esc(p.uid)}" data-rollout="${r ? r.id : ""}">上报就绪</button>`
         : `<span class="muted tiny">—</span>`;
       return `
-        <tr class="ordinal-row">
-          <td class="ordinal">${row.ordinal}</td>
+        <tr class="ordinal-row ${stuck ? "stuck" : ""}">
+          <td class="ordinal">${row.ordinal}${stuck ? `<div class="tiny bad-text">卡住</div>` : ""}</td>
           <td>
             ${p ? `<code class="uid">${esc(p.short_uid)}</code><div class="tiny muted">${esc(p.name)}</div>` : `<span class="muted">无运行实例</span>`}
           </td>
@@ -238,6 +278,22 @@
     } else if (role === "continue") {
       const r = activeRollout();
       action("continue", { rollout_id: r ? r.id : null });
+    } else if (role === "retry") {
+      const r = activeRollout();
+      action("retry", { rollout_id: r ? r.id : null }).then((s) => {
+        if (s) {
+          if (s.rollout && s.rollout.phase === "blocked") {
+            notify("err", `序号 ${s.rollout.current} 仍然写盘失败，请确认磁盘已恢复`);
+          } else {
+            notify("ok", `已从卡住的步骤继续，序号 ${r ? r.current : ""} 恢复推进`);
+          }
+        }
+      });
+    } else if (role === "disk-fault") {
+      const enabled = btn.dataset.enabled === "1";
+      action("disk-fault", { enabled }).then((s) => {
+        if (s) notify(enabled ? "warn" : "ok", enabled ? "已注入写盘失败：后续卷写入都会报错" : "写盘已恢复，可重试卡住的步骤");
+      });
     } else if (role === "pause") {
       const r = activeRollout();
       action("pause", { enabled: btn.dataset.enabled === "1", rollout_id: r ? r.id : null });

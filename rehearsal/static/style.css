@@ -99,7 +99,13 @@ input#image:focus { outline: 2px solid rgba(92,184,255,.35); border-color: var(-
 .step .desc { flex: 1; }
 .step .desc .title { font-weight: 600; }
 .stage-note { padding: 10px 12px; border-left: 3px solid var(--warn); background: rgba(255,180,84,.07); border-radius: 6px; margin: 12px 0; font-size: 13px; }
+.stage-note.danger-note { border-left-color: var(--bad); background: rgba(255,107,107,.09); }
 .actions-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.step.blocked { border-color: var(--bad); background: rgba(255,107,107,.1); }
+.step.blocked .badge { background: var(--bad); color: #2a0d0c; }
+.bad-text { color: var(--bad); font-weight: 700; }
+tr.ordinal-row.stuck td { background: rgba(255,107,107,.07); }
+tr.ordinal-row.stuck td.ordinal { color: var(--bad); }
 
 .table-wrap { overflow-x: auto; }
 table.pods { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -124,9 +130,11 @@ table.pods td.ordinal { font-family: ui-monospace, monospace; font-size: 16px; f
 .log time { color: #5d7183; font-family: ui-monospace, monospace; }
 .log-warn { background: rgba(255,180,84,.06); color: #ffd19a; }
 .log-success { background: rgba(61,220,151,.06); color: #9cf0c8; }
+.log-error { background: rgba(255,107,107,.08); color: #ffc4c4; }
 
 .flash { margin: 0 0 14px; padding: 12px 14px; border-radius: 9px; font-size: 13.5px; border: 1px solid transparent; }
 .flash.ok { background: rgba(61,220,151,.1); border-color: rgba(61,220,151,.4); color: #b6f5d7; }
+.flash.warn { background: rgba(255,180,84,.1); border-color: rgba(255,180,84,.4); color: #ffd9a3; }
 .flash.err { background: rgba(255,107,107,.1); border-color: rgba(255,107,107,.4); color: #ffc4c4; }
 
 footer { color: var(--muted); font-size: 12px; margin-top: 24px; }

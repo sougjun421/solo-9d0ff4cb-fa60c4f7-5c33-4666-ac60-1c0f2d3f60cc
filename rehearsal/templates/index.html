@@ -62,6 +62,13 @@
         <button class="btn danger" data-action="rollback" id="rollback-btn"
                 {% if not state.baseline_image %}disabled{% endif %}>撤回本轮升级</button>
         <p class="hint tiny" id="rollback-note"></p>
+
+        <h2 class="sep">磁盘故障注入</h2>
+        <p class="hint tiny">
+          模拟卷写盘失败：拆旧或建新写盘失败时，卷内容与挂载记录保持失败前状态，
+          页面会标出卡住的序号与步骤；写盘恢复后可从该步继续。
+        </p>
+        <div id="disk-body" class="actions-row"></div>
       </section>
 
       <section class="card rollout">

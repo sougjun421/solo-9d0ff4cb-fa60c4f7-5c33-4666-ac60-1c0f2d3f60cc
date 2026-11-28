@@ -19,17 +19,20 @@ The model mirrors the important semantics of a StatefulSet with
 
 from __future__ import annotations
 
+import copy
 import re
 import secrets
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from .store import VolumeStore
+from .store import DiskWriteError, VolumeStore
 
 IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,199}$")
 
-ACTIVE_PHASES = {"in_progress", "paused"}
+# A blocked rollout is still "active": no new rollout may start, and the
+# stuck step can be retried once the disk recovers.
+ACTIVE_PHASES = {"in_progress", "paused", "blocked"}
 
 
 class RehearsalError(Exception):
@@ -109,12 +112,17 @@ class Rollout:
     pause_between: bool
     started_at: str
     phase: str = "in_progress"
-    stage: str = "idle"  # "awaiting_create" | "awaiting_ready" | "idle"
+    # "awaiting_create" | "awaiting_ready" | "idle"
+    # | "teardown_failed" | "create_failed"
+    stage: str = "idle"
     current: int | None = None
     awaiting_uid: str | None = None
     remaining: list[int] = field(default_factory=list)
     completed: list[int] = field(default_factory=list)
     finished_at: str | None = None
+    # Set while phase == "blocked": the disk-write failure that parked the
+    # current ordinal.  Cleared as soon as the stuck step succeeds.
+    failure: dict | None = None
 
     @property
     def active(self) -> bool:
@@ -136,6 +144,7 @@ class Rollout:
             "pause_between": self.pause_between,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "failure": copy.deepcopy(self.failure) if self.failure else None,
         }
 
 
@@ -215,6 +224,8 @@ class RehearsalController:
 
     def reset(self, *, wipe_volumes: bool = True, log: bool = True) -> None:
         with self._lock:
+            if wipe_volumes and self.store.write_failing:
+                raise RehearsalError("磁盘处于故障状态，拒绝重置以免破坏卷数据", 409)
             if wipe_volumes:
                 self.store.reset()
             self._seed_volumes()
@@ -232,6 +243,24 @@ class RehearsalController:
                 self._log("演练环境已重置：三个有序 Pod 均以基线镜像就绪")
             self._assert_volume_ownership()
 
+    # --------------------------------------------------------------- disk fault
+
+    def set_disk_fault(self, enabled: bool) -> dict:
+        with self._lock:
+            self.store.set_fail_writes(enabled)
+            if enabled:
+                self._log(
+                    "注入磁盘写故障：此后所有卷写盘都会失败，失败步骤不会改动卷",
+                    level="error",
+                )
+            else:
+                self._log("磁盘写故障已解除：可以从卡住的步骤继续", level="success")
+            return self.state()
+
+    def disk_fault_active(self) -> bool:
+        with self._lock:
+            return self.store.write_failing
+
     def _make_pod(self, ordinal: int, image: str, revision: str, *, ready: bool = False) -> Pod:
         pod = Pod(
             uid=self._new_uid(ordinal),
@@ -243,12 +272,17 @@ class RehearsalController:
             ready=ready,
             ready_at=_now() if ready else None,
         )
-        volume = self.store.attach(ordinal, pod.uid)
-        self.store.write(
+        # One atomic disk commit for the whole "new pod mounts the claim"
+        # transition: exactly one mount record is written, and if the write
+        # fails neither the claim nor the in-memory volume is changed.
+        volume = self.store.attach(
             ordinal,
-            last_writer=pod.uid,
-            last_image=image,
-            last_mount_at=pod.created_at,
+            pod.uid,
+            metadata={
+                "last_writer": pod.uid,
+                "last_image": image,
+                "last_mount_at": pod.created_at,
+            },
         )
         self._log(
             f"实例 {pod.name} 已创建（{image}），挂载卷 {volume.claim}",
@@ -335,10 +369,20 @@ class RehearsalController:
 
             # Revoke volumes from not-yet-ready upgrade pods right away.  These
             # pods must never take over a claim after rollback is in effect.
+            # A failed disk write blocks the new rollout at the offending
+            # ordinal; every already-retired pod stays retired and the claim
+            # state on disk/memory is untouched by the failing step.
+            preflight_ordinal: int | None = None
+            preflight_exc: DiskWriteError | None = None
             for ordinal in dirty:
                 pod = self.pods.get(ordinal)
                 if pod is not None and not pod.ready and pod.image != self.baseline_image:
-                    self._retire(ordinal, pod, reason="回滚生效，未建成实例被撤销")
+                    try:
+                        self._retire(ordinal, pod, reason="回滚生效，未建成实例被撤销")
+                    except DiskWriteError as fault:
+                        preflight_ordinal = ordinal
+                        preflight_exc = fault
+                        break
 
             self.rollout_seq += 1
             from_images = sorted(
@@ -360,6 +404,15 @@ class RehearsalController:
                 "无需等待坏实例就绪",
                 level="warn",
             )
+            if preflight_ordinal is not None:
+                self._block(
+                    rollout,
+                    preflight_ordinal,
+                    "teardown_failed",
+                    preflight_exc,
+                    preflight=True,
+                )
+                return self.state()
             self._begin_ordinal(rollout, rollout.remaining[0])
             return self.state()
 
@@ -371,12 +424,50 @@ class RehearsalController:
             if rollout.current in self.pods:
                 raise RehearsalError("该序号已有运行中的实例，拒绝重复建新", 409)
             rollout.phase = "in_progress"
+            # A disk fault here parks the rollout at create_failed instead of
+            # leaving a half-built pod; the step can be retried later.
             self._create_current(rollout)
             return self.state()
+
+    def retry_blocked(self, *, rollout_id: int | None = None) -> dict:
+        """Retry the teardown/create step that failed on a disk write."""
+        with self._lock:
+            rollout = self._require_active(rollout_id)
+            if rollout.phase != "blocked" or rollout.current is None:
+                raise RehearsalError("当前没有因写盘失败而卡住的步骤", 409)
+            ordinal = rollout.current
+            preflight = bool(rollout.failure and rollout.failure.get("preflight"))
+
+            if rollout.stage == "teardown_failed":
+                if ordinal not in self.pods:
+                    raise RehearsalError(
+                        "拆旧失败的旧实例已不存在，状态不一致，请重置演练", 409
+                    )
+                rollout.phase = "in_progress"
+                if not self._teardown(ordinal, rollout):
+                    return self.state()  # disk still failing: stay blocked
+                if preflight:
+                    # The rollout never really started; drive it from the
+                    # highest remaining ordinal in the correct order.
+                    self._begin_ordinal(rollout, rollout.remaining[0])
+                else:
+                    self._after_teardown(rollout)
+                return self.state()
+
+            if rollout.stage == "create_failed":
+                if ordinal in self.pods:
+                    raise RehearsalError("该序号已有运行中的实例，拒绝重复建新", 409)
+                rollout.phase = "in_progress"
+                self._create_current(rollout)
+                return self.state()
+
+            raise RehearsalError(f"未知的卡住步骤：{rollout.stage}", 409)
 
     def set_pause(self, enabled: bool, *, rollout_id: int | None = None) -> dict:
         with self._lock:
             rollout = self._require_active(rollout_id)
+            if rollout.phase == "blocked":
+                raise RehearsalError("演练卡在写盘失败步骤，请先恢复写盘并重试", 409)
             rollout.pause_between = bool(enabled)
             self._log(
                 "后续重建将在拆旧与建新之间暂停" if enabled else "后续重建将连续执行",
@@ -424,13 +515,50 @@ class RehearsalController:
 
     # ------------------------------------------------------------ state machine
 
+    def _block(
+        self,
+        rollout: Rollout,
+        ordinal: int,
+        stage: str,
+        exc: Exception,
+        *,
+        preflight: bool = False,
+    ) -> None:
+        """Park the rollout at the failed step without changing any volume state."""
+        rollout.phase = "blocked"
+        rollout.stage = stage
+        rollout.current = ordinal
+        rollout.awaiting_uid = None
+        rollout.failure = {
+            "stage": stage,
+            "ordinal": ordinal,
+            "error": str(exc),
+            "at": _now(),
+            "preflight": preflight,
+        }
+        kind = "拆旧" if stage == "teardown_failed" else "建新"
+        self._log(
+            f"序号 {ordinal} {kind}写盘失败，演练在该步卡住：{exc}；"
+            "卷内容与挂载记录保持失败前状态，写盘恢复后可从该步继续",
+            level="error",
+            ordinal=ordinal,
+        )
+
     def _begin_ordinal(self, rollout: Rollout, ordinal: int) -> None:
         rollout.current = ordinal
         rollout.awaiting_uid = None
-        self._teardown(ordinal, rollout)
+        if not self._teardown(ordinal, rollout):
+            return  # teardown failed on disk; rollout is blocked, pod still owns the claim
+        self._after_teardown(rollout)
+
+    def _after_teardown(self, rollout: Rollout) -> None:
+        """Park at the brake point or create the replacement after a successful teardown."""
+        ordinal = rollout.current
+        assert ordinal is not None
         if rollout.pause_between:
             rollout.stage = "awaiting_create"
             rollout.phase = "paused"
+            rollout.failure = None
             self._log(
                 f"实例 {self.statefulset}-{ordinal} 旧 Pod 已拆除；"
                 f"{'升级' if rollout.kind == 'upgrade' else '回滚'}按设置在建新前暂停",
@@ -446,29 +574,52 @@ class RehearsalController:
         if ordinal in self.pods:
             raise RehearsalError("卷已被其他实例占用，拒绝建新", 409)
         revision = self._new_revision(rollout.target_image)
-        pod = self._make_pod(ordinal, rollout.target_image, revision)
+        try:
+            pod = self._make_pod(ordinal, rollout.target_image, revision)
+        except DiskWriteError as exc:
+            # The attach never persisted: no mount record was written, the
+            # claim stays unbound and no pod is registered for this ordinal.
+            self._block(rollout, ordinal, "create_failed", exc)
+            return
         self.pods[ordinal] = pod
+        rollout.phase = "in_progress"
         rollout.stage = "awaiting_ready"
         rollout.awaiting_uid = pod.uid
+        rollout.failure = None
         self._log(
             f"实例 {pod.name} 等待就绪后才能推进到下一个序号",
             ordinal=ordinal,
             uid=pod.uid,
         )
 
-    def _teardown(self, ordinal: int, rollout: Rollout) -> None:
+    def _teardown(self, ordinal: int, rollout: Rollout) -> bool:
+        """Tear down the current pod.
+
+        Returns ``True`` when the ordinal is empty (pod was retired, or there
+        was nothing to retire); ``False`` when the disk write failed and the
+        rollout has been blocked with the old pod still holding its claim.
+        """
         pod = self.pods.get(ordinal)
-        if pod is not None:
-            self._retire(ordinal, pod, reason=f"{rollout.kind} 替换")
-        else:
+        if pod is None:
             self._log(
                 f"序号 {ordinal} 当前无运行实例，直接进入重建",
                 ordinal=ordinal,
             )
+            return True
+        try:
+            self._retire(ordinal, pod, reason=f"{rollout.kind} 替换")
+        except DiskWriteError as exc:
+            # detach never persisted and nothing in memory moved: the old pod
+            # remains registered, still ready, and remains the claim owner.
+            self._block(rollout, ordinal, "teardown_failed", exc)
+            return False
+        return True
 
     def _retire(self, ordinal: int, pod: Pod, *, reason: str) -> None:
-        pod.terminated_at = _now()
+        # Detach first: if this write fails the method raises before any
+        # in-memory retirement bookkeeping, so the pod keeps owning its claim.
         self.store.detach(ordinal, pod.uid)
+        pod.terminated_at = _now()
         self.retired.append(
             RetiredPod(
                 uid=pod.uid,
@@ -597,6 +748,7 @@ class RehearsalController:
                 "retired": [r.to_dict() for r in reversed(self.retired[-8:])],
                 "events": list(reversed(self.events[-40:])),
                 "large_to_small": [self.replicas - 1 - i for i in range(self.replicas)],
+                "disk_fault": self.store.write_failing,
                 "invariants": {
                     "ok": len(owners) == len(set(owners)) and not self._assert_volume_ownership(),
                     "issues": self._assert_volume_ownership(),
